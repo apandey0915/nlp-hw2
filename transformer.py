@@ -67,7 +67,7 @@ class Transformer(nn.Module):
 # Your implementation of the Transformer layer goes here. It should take vectors and return the same number of vectors
 # of the same length, applying self-attention, the feedforward layer, etc.
 class TransformerLayer(nn.Module):
-    def __init__(self, d_model, d_internal, causal=False):
+    def __init__(self, d_model, d_internal, causal=False, dropout=0.1):
         """
         :param d_model: The dimension of the inputs and outputs of the layer (note that the inputs and outputs
         have to be the same size for the residual connection to work)
@@ -88,8 +88,14 @@ class TransformerLayer(nn.Module):
             nn.ReLU(),
             nn.Linear(4*d_model, d_model),
         )
+        
+        # add norms + dropout for stability with depth
+        self.ln1 = nn.LayerNorm(d_model)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.drop = nn.Dropout(dropout)
 
     def forward(self, input_vecs):
+        x_norm = self.ln1(input_vecs)
         Q = self.W_q(input_vecs)
         K = self.W_k(input_vecs)
         V = self.W_v(input_vecs)
@@ -104,10 +110,12 @@ class TransformerLayer(nn.Module):
         attn = torch.softmax(scores, dim=-1)  # row-normalized; rows sum to 1
 
         out = self.W_o(attn @ V)
+    
+        x = input_vecs + self.drop(out) # residual 1
         
-        x = input_vecs + out # residual 1
-        x = x + self.ffn(x) # residual 2
-        return x, attn
+        ff = self.ffn(self.ln2(x))
+        out = x + self.drop(ff) # residual 2
+        return out, attn
 
 
 # Implementation of positional encoding that you can use in your network
@@ -150,7 +158,7 @@ def train_classifier(args, train, dev):
     # hyperparams 
     d_model = 96
     d_internal = 64
-    num_layers = 1
+    num_layers = 4 # was 1
     num_classes = 3
     num_positions = 20
     vocab_size = 27
