@@ -53,6 +53,7 @@ class MultiHeadSelfAttention(nn.Module):
         self.register_buffer("causal_mask", mask, persistent=False)
 
     def forward(self, x): 
+        # x: [batch, time, d_model]
         B, T, D = x.shape
         qkv = self.qkv(x)
         q, k, v = qkv.chunk(3, dim=-1)
@@ -61,9 +62,11 @@ class MultiHeadSelfAttention(nn.Module):
         q, k, v = map(split, (q, k, v))
         scores = (q @ k.transpose(-2, -1)) * self.scale
         scores = scores.masked_fill(self.causal_mask[:T, :T], float('-inf'))
+        # Softmax over last dim (attention weights)
         attn = torch.softmax(scores, dim=-1)
         attn = self.drop(attn)
         z = attn @ v
+        # Merge heads back: [batch, n_heads, time, d_head] -> [batch, time, d_model]
         z = z.transpose(1, 2).contiguous().view(B, T, D)
         return self.proj(z)
 
@@ -127,6 +130,7 @@ class NeuralLanguageModel(LanguageModel):
     def get_next_char_log_probs(self, context) -> np.ndarray:
         self.net.eval()
 
+        # Convert context string to list of indices (truncate to max_len)
         ids = [self.vocab_index.index_of(c) for c in context[-self.max_len:]]
         
         if len(ids) < self.max_len:
@@ -164,6 +168,7 @@ def train_lm(args, train_text, dev_text, vocab_index):
     ids = [vocab_index.index_of(c) for c in train_text if vocab_index.index_of(c) != -1]
 
     def make_batch_arrays(ids_list):
+        # For each position, create a context window of length T (pad left with space if needed)
         X, Y = [], []
         for i in range(len(ids_list)):
             start = max(0, i - T)
@@ -186,8 +191,10 @@ def train_lm(args, train_text, dev_text, vocab_index):
             idx = order[s:s+B]
             xb = torch.from_numpy(Xtr[idx]).to(device)
             yb = torch.from_numpy(Ytr[idx]).to(device)
+            # Forward pass: get logits for all positions
             logits = net(xb)
             logits_last = logits[:, -1, :]
+            # Compute cross-entropy loss
             loss = loss_f(logits_last, yb)
             opt.zero_grad(set_to_none=True)
             loss.backward()
