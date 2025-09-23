@@ -157,7 +157,7 @@ def train_lm(args, train_text, dev_text, vocab_index):
     V = len(vocab_index)
     T = 19 # lm.py queries contexts up to 19 chars: text[max(0,i-19):i]
     B = 256 # batch size
-    EPOCHS = 3
+    EPOCHS = 2 # was 3
     LR = 2e-3
 
     net = TransformerLM(vocab_size=V, d_model=256, n_heads=4, n_layers=2, ff_mult=4, max_len=T, dropout=0.1).to(device)

@@ -1,6 +1,6 @@
 # transformer.py
 
-import time
+import math
 import torch
 import torch.nn as nn
 import numpy as np
@@ -41,7 +41,10 @@ class Transformer(nn.Module):
         super().__init__()
         self.emb = nn.Embedding(vocab_size, d_model)
         self.pos = PositionalEncoding(d_model, num_positions=num_positions, batched=False)
-        self.layers = nn.ModuleList([TransformerLayer(d_model, d_internal, causal=causal) for _ in range(num_layers)])
+        self.layers = nn.ModuleList([
+            TransformerLayer(d_model, d_internal, causal=causal, dropout=0.1, num_positions=num_positions) 
+            for _ in range(num_layers)
+        ])
         self.classifier = nn.Linear(d_model, num_classes)  # per-position logits
         self.causal = causal
 
@@ -67,7 +70,7 @@ class Transformer(nn.Module):
 # Your implementation of the Transformer layer goes here. It should take vectors and return the same number of vectors
 # of the same length, applying self-attention, the feedforward layer, etc.
 class TransformerLayer(nn.Module):
-    def __init__(self, d_model, d_internal, causal=False, dropout=0.1):
+    def __init__(self, d_model, d_internal, causal=False, dropout=0.1, num_positions=20):
         """
         :param d_model: The dimension of the inputs and outputs of the layer (note that the inputs and outputs
         have to be the same size for the residual connection to work)
@@ -76,45 +79,46 @@ class TransformerLayer(nn.Module):
         """
         super().__init__()
         self.causal = causal
-        # projections for Q, K, V
+        self.scale = 1.0 / math.sqrt(d_internal)
+        
         self.W_q = nn.Linear(d_model, d_internal, bias=False)
         self.W_k = nn.Linear(d_model, d_internal, bias=False)
         self.W_v = nn.Linear(d_model, d_internal, bias=False)
-        # project back to model dim
         self.W_o = nn.Linear(d_internal, d_model, bias=False)
-        # positionwise feed-forward
+        
         self.ffn = nn.Sequential(
             nn.Linear(d_model, 4*d_model),
             nn.ReLU(),
             nn.Linear(4*d_model, d_model),
         )
         
-        # add norms + dropout for stability with depth
+        # add norms and dropout 
         self.ln1 = nn.LayerNorm(d_model)
         self.ln2 = nn.LayerNorm(d_model)
         self.drop = nn.Dropout(dropout)
+        
+        mask = torch.triu(torch.ones(num_positions, num_positions), diagonal=1).bool()
+        self.register_buffer("causal_mask_full", mask, persistent=False)
 
     def forward(self, input_vecs):
         x_norm = self.ln1(input_vecs)
         Q = self.W_q(x_norm)
         K = self.W_k(x_norm)
         V = self.W_v(x_norm)
-        S = input_vecs.shape[0]
         
-        scores = (Q @ K.transpose(0, 1)) / np.sqrt(K.shape[-1])
+        S = input_vecs.shape[0]
+        scores = (Q @ K.transpose(0, 1)) / np.sqrt(K.shape[-1]) * self.scale
         
         if self.causal:
-            mask = torch.triu(torch.ones(S, S, device=scores.device), diagonal=1).bool()
-            scores = scores.masked_fill(mask, float('-inf'))
+            scores = scores.masked_fill(self.causal_mask_full[:S, :S].to(scores.device), float('-inf'))
         
         attn = torch.softmax(scores, dim=-1)  # row-normalized; rows sum to 1
-
         out = self.W_o(attn @ V)
-    
-        x = input_vecs + self.drop(out) # residual 1
+        x = input_vecs + self.drop(out)
         
+        # pre-norm FFN
         ff = self.ffn(self.ln2(x))
-        out = x + self.drop(ff) # residual 2
+        out = x + self.drop(ff)
         return out, attn
 
 
@@ -158,7 +162,7 @@ def train_classifier(args, train, dev):
     # hyperparams 
     d_model = 96
     d_internal = 64
-    num_layers = 4 # was 1
+    num_layers = 4  
     num_classes = 3
     num_positions = 20
     vocab_size = 27
@@ -166,17 +170,25 @@ def train_classifier(args, train, dev):
     # The following code DOES WORK NOW :D (running on hopes and prayers)
     model = Transformer(vocab_size, num_positions, d_model, d_internal, num_classes, num_layers)
     model.causal = (getattr(args, "task", "BEFORE") == "BEFORE")
+    
     for layer in model.layers:
         layer.causal = model.causal
+        
     optimizer = optim.Adam(model.parameters(), lr=5e-4)
     loss_fcn = nn.NLLLoss()
 
     num_epochs = 10
+    target_acc = 0.991 if getattr(args, "task", "BEFORE") == "BEFORE" else 0.981
+    patience = 2
+    best_loss = float('inf')
+    no_improve = 0
+    
     model.train()
     for t in range(num_epochs):
         loss_this_epoch = 0.0
         ex_idxs = list(range(len(train))) # cleaner line 
         random.shuffle(ex_idxs)
+        
         for ex_idx in ex_idxs:
             ex = train[ex_idx]
             log_probs, _ = model(ex.input_tensor)
@@ -188,6 +200,35 @@ def train_classifier(args, train, dev):
             optimizer.step()
             loss_this_epoch += loss.item()
         print(f"Epoch {t+1}/{num_epochs} - loss: {loss_this_epoch:.4f}")
+        
+        # Dev slice accuracy
+        model.eval()
+        with torch.no_grad():
+            correct, total = 0, 0
+            for ex in dev[:200]:
+                lp, _ = model(ex.input_tensor)
+                preds = torch.argmax(lp, dim=1)
+                correct += int((preds == ex.output_tensor).sum().item())
+                total += len(ex.output_tensor)
+        acc = correct / max(total, 1)
+        print(f"  Dev slice acc: {acc:.3f}")
+        model.train()
+        
+        # stop if we already exceed the target (hopefully this makes it quicker)
+        if acc >= target_acc:
+            print(f"Early stop: reached target dev slice acc {target_acc:.3f}")
+            break
+
+        # or stop on loss plateau (safety)
+        if loss_this_epoch < best_loss - 1e-3:
+            best_loss = loss_this_epoch
+            no_improve = 0
+        else:
+            no_improve += 1
+            if no_improve >= patience:
+                print("Early stop: loss plateau")
+                break
+        
     model.eval()
     return model
 
