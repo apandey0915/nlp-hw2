@@ -96,9 +96,9 @@ class TransformerLayer(nn.Module):
 
     def forward(self, input_vecs):
         x_norm = self.ln1(input_vecs)
-        Q = self.W_q(input_vecs)
-        K = self.W_k(input_vecs)
-        V = self.W_v(input_vecs)
+        Q = self.W_q(x_norm)
+        K = self.W_k(x_norm)
+        V = self.W_v(x_norm)
         S = input_vecs.shape[0]
         
         scores = (Q @ K.transpose(0, 1)) / np.sqrt(K.shape[-1])
