@@ -29,7 +29,7 @@ class LetterCountingExample(object):
 # a single layer of the Transformer; this Module will take the raw words as input and do all of the steps necessary
 # to return distributions over the labels (0, 1, or 2).
 class Transformer(nn.Module):
-    def __init__(self, vocab_size, num_positions, d_model, d_internal, num_classes, num_layers):
+    def __init__(self, vocab_size, num_positions, d_model, d_internal, num_classes, num_layers, causal=False):
         """
         :param vocab_size: vocabulary size of the embedding layer
         :param num_positions: max sequence length that will be fed to the model; should be 20
@@ -39,22 +39,35 @@ class Transformer(nn.Module):
         :param num_layers: number of TransformerLayers to use; can be whatever you want
         """
         super().__init__()
-        raise Exception("Implement me")
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.pos = PositionalEncoding(d_model, num_positions=num_positions, batched=False)
+        self.layers = nn.ModuleList([TransformerLayer(d_model, d_internal, causal=causal) for _ in range(num_layers)])
+        self.classifier = nn.Linear(d_model, num_classes)  # per-position logits
+        self.causal = causal
 
     def forward(self, indices):
         """
-
         :param indices: list of input indices
         :return: A tuple of the softmax log probabilities (should be a 20x3 matrix) and a list of the attention
         maps you use in your layers (can be variable length, but each should be a 20x20 matrix)
         """
-        raise Exception("Implement me")
+        x = self.emb(indices)
+        x = self.pos(x)
+        
+        attn_maps = []
+        for layer in self.layers:
+            x, attn = layer(x)
+            attn_maps.append(attn)
+            
+        logits = self.classifier(x)
+        log_probs = torch.log_softmax(logits, dim=-1)
+        return log_probs, attn_maps
 
 
 # Your implementation of the Transformer layer goes here. It should take vectors and return the same number of vectors
 # of the same length, applying self-attention, the feedforward layer, etc.
 class TransformerLayer(nn.Module):
-    def __init__(self, d_model, d_internal):
+    def __init__(self, d_model, d_internal, causal=False):
         """
         :param d_model: The dimension of the inputs and outputs of the layer (note that the inputs and outputs
         have to be the same size for the residual connection to work)
@@ -62,10 +75,39 @@ class TransformerLayer(nn.Module):
         should both be of this length.
         """
         super().__init__()
-        raise Exception("Implement me")
+        self.causal = causal
+        # projections for Q, K, V
+        self.W_q = nn.Linear(d_model, d_internal, bias=False)
+        self.W_k = nn.Linear(d_model, d_internal, bias=False)
+        self.W_v = nn.Linear(d_model, d_internal, bias=False)
+        # project back to model dim
+        self.W_o = nn.Linear(d_internal, d_model, bias=False)
+        # positionwise feed-forward
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, 4*d_model),
+            nn.ReLU(),
+            nn.Linear(4*d_model, d_model),
+        )
 
     def forward(self, input_vecs):
-        raise Exception("Implement me")
+        Q = self.W_q(input_vecs)
+        K = self.W_k(input_vecs)
+        V = self.W_v(input_vecs)
+        S = input_vecs.shape[0]
+        
+        scores = (Q @ K.transpose(0, 1)) / np.sqrt(K.shape[-1])
+        
+        if self.causal:
+            mask = torch.triu(torch.ones(S, S, device=scores.device), diagonal=1).bool()
+            scores = scores.masked_fill(mask, float('-inf'))
+        
+        attn = torch.softmax(scores, dim=-1)  # row-normalized; rows sum to 1
+
+        out = self.W_o(attn @ V)
+        
+        x = input_vecs + out # residual 1
+        x = x + self.ffn(x) # residual 2
+        return x, attn
 
 
 # Implementation of positional encoding that you can use in your network
@@ -101,31 +143,43 @@ class PositionalEncoding(nn.Module):
             return x + self.emb(indices_to_embed)
 
 
-# This is a skeleton for train_classifier: you can implement this however you want
 def train_classifier(args, train, dev):
-    raise Exception("Not fully implemented yet")
+    # for reproducibility
+    torch.manual_seed(0); random.seed(0); np.random.seed(0)
+    
+    # hyperparams 
+    d_model = 96
+    d_internal = 64
+    num_layers = 1
+    num_classes = 3
+    num_positions = 20
+    vocab_size = 27
 
-    # The following code DOES NOT WORK but can be a starting point for your implementation
-    # Some suggested snippets to use:
-    model = Transformer(...)
-    model.zero_grad()
-    model.train()
-    optimizer = optim.Adam(model.parameters(), lr=1e-4)
+    # The following code DOES WORK NOW :D (running on hopes and prayers)
+    model = Transformer(vocab_size, num_positions, d_model, d_internal, num_classes, num_layers)
+    model.causal = (getattr(args, "task", "BEFORE") == "BEFORE")
+    for layer in model.layers:
+        layer.causal = model.causal
+    optimizer = optim.Adam(model.parameters(), lr=5e-4)
+    loss_fcn = nn.NLLLoss()
 
     num_epochs = 10
-    for t in range(0, num_epochs):
+    model.train()
+    for t in range(num_epochs):
         loss_this_epoch = 0.0
-        random.seed(t)
-        # You can use batching if you'd like
-        ex_idxs = [i for i in range(0, len(train))]
+        ex_idxs = list(range(len(train))) # cleaner line 
         random.shuffle(ex_idxs)
-        loss_fcn = nn.NLLLoss()
         for ex_idx in ex_idxs:
-            loss = loss_fcn(...) # TODO: Run forward and compute loss
-            # model.zero_grad()
-            # loss.backward()
-            # optimizer.step()
+            ex = train[ex_idx]
+            log_probs, _ = model(ex.input_tensor)
+            loss = loss_fcn(log_probs, ex.output_tensor)
+            
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
             loss_this_epoch += loss.item()
+        print(f"Epoch {t+1}/{num_epochs} - loss: {loss_this_epoch:.4f}")
     model.eval()
     return model
 
